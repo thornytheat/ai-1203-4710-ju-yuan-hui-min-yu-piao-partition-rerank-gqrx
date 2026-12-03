@@ -4,7 +4,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from concert_seat_rerank.seat_bias_estimator import (
     BiasModelSnapshot,
@@ -62,6 +62,12 @@ class VenueStateStore:
                     CREATE TABLE IF NOT EXISTS calibration_holdout_state (
                         slot_key INTEGER PRIMARY KEY CHECK (slot_key = 1),
                         holdout_json TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS performance_status_state (
+                        performance_id TEXT PRIMARY KEY,
+                        status TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
                     );
                     """
                 )
@@ -272,6 +278,64 @@ class VenueStateStore:
                 "SELECT holdout_json FROM calibration_holdout_state WHERE slot_key = 1"
             ).fetchone()
             return json.loads(str(row["holdout_json"])) if row is not None else {}
+        finally:
+            conn.close()
+
+    def append_pool_tickets(self, raw_rows: Sequence[Mapping[str, object]]) -> int:
+        """Merge returned/refunded ticket rows into the live pool exactly once.
+
+        Pool state is live inventory, not the ledger: the immutable batch
+        snapshots remain untouched, so a refund can never rewrite history.
+        """
+        rows_to_merge = [dict(r) for r in raw_rows if str(r.get("ticket_id", "")).strip()]
+        if not rows_to_merge:
+            return 0
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT snapshot_utc, venue_name, tickets_json FROM showtime_pool_state WHERE slot_key = 1"
+            ).fetchone()
+            if row is None:
+                return 0
+            existing = json.loads(str(row["tickets_json"]))
+            existing_ids = {str(t.get("ticket_id", "")) for t in existing}
+            added = [r for r in rows_to_merge if str(r.get("ticket_id")) not in existing_ids]
+            if not added:
+                return 0
+            merged = existing + added
+            with conn:
+                conn.execute(
+                    "UPDATE showtime_pool_state SET tickets_json = ? WHERE slot_key = 1",
+                    (json.dumps(merged, ensure_ascii=False, sort_keys=True),),
+                )
+            return len(added)
+        finally:
+            conn.close()
+
+    def fetch_performance_statuses(self) -> dict[str, str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT performance_id, status FROM performance_status_state").fetchall()
+            return {str(r["performance_id"]): str(r["status"]) for r in rows}
+        finally:
+            conn.close()
+
+    def upsert_performance_status(self, statuses: Mapping[str, str]) -> None:
+        if not statuses:
+            return
+        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = self._connect()
+        try:
+            with conn:
+                for performance_id, status in statuses.items():
+                    conn.execute(
+                        """
+                        INSERT INTO performance_status_state (performance_id, status, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(performance_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at
+                        """,
+                        (str(performance_id), str(status), updated_at),
+                    )
         finally:
             conn.close()
 

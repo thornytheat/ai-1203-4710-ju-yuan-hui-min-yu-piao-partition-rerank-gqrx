@@ -17,6 +17,7 @@ from .types import (
     PackerConfig,
     RerankEvalReport,
     RerankOutcome,
+    ScoredSeat,
 )
 
 
@@ -161,27 +162,21 @@ class TierDiversityPacker:
     def policy_digest(self) -> str:
         return self._policy_digest
 
-    def rerank_and_pack(
+    def score_candidates(
         self,
         *,
         tickets: Sequence[SeatTicket],
         urgency_items: Sequence[UrgencyScoreItem],
         sightline_scores: Sequence[SightlineScore],
         bias_registry: PropensityRegistry,
-        top_k: int = 8,
-        strict_caps: bool = True,
-    ) -> RerankOutcome:
-        if not tickets or top_k <= 0:
-            return RerankOutcome(
-                status=PackStatus.EMPTY_POOL,
-                policy_digest=self._policy_digest,
-                bias_model_version=bias_registry.model_version,
-                ood_rejected_ids=(),
-                deferred_by_diversity_ids=(),
-                tier_distribution={},
-                floor_distribution={},
-                ranked_seats=(),
-            )
+    ) -> tuple[tuple[ScoredSeat, ...], tuple[str, ...]]:
+        """Fuse channels into one deterministic candidate order plus OOD rejects.
+
+        This is the ordering the pagination layer slices page by page, so the
+        whole batch keeps a single stable ranking instead of re-ranking per page.
+        """
+        if not tickets:
+            return (), ()
 
         urgency_by_id = {u.ticket_id: u for u in urgency_items}
         sight_by_id = {s.ticket_id: s for s in sightline_scores}
@@ -196,16 +191,7 @@ class TierDiversityPacker:
             eligible.append(seat)
 
         if not eligible:
-            return RerankOutcome(
-                status=PackStatus.ALL_OOD_REJECTED,
-                policy_digest=self._policy_digest,
-                bias_model_version=bias_registry.model_version,
-                ood_rejected_ids=tuple(sorted(ood_rejected)),
-                deferred_by_diversity_ids=(),
-                tier_distribution={},
-                floor_distribution={},
-                ranked_seats=(),
-            )
+            return (), tuple(sorted(ood_rejected))
 
         urgency_raw = [
             (seat.ticket_id, urgency_by_id[seat.ticket_id].urgency_prob)
@@ -234,7 +220,9 @@ class TierDiversityPacker:
         max_rrf = 1.0 / (rrf_k + 1.0)
         q_alpha = max(0.0, min(1.0, float(self.config.quantile_alpha)))
 
-        scored_pool: list[tuple[float, float, str, SeatTicket, float, float, tuple[ChannelBreakdown, ...]]] = []
+        scored_pool: list[
+            tuple[float, float, str, SeatTicket, float, float, tuple[ChannelBreakdown, ...]]
+        ] = []
         for seat in eligible:
             contribs: list[ChannelBreakdown] = []
             base_sum = 0.0
@@ -269,62 +257,131 @@ class TierDiversityPacker:
             )
 
         scored_pool.sort(key=lambda row: (-row[0], -row[1], row[2]))
+        ordered = tuple(
+            ScoredSeat(
+                seat=row[3],
+                final_score=row[0],
+                fused_base_score=row[5],
+                ips_multiplier=row[4],
+                channels=row[6],
+            )
+            for row in scored_pool
+        )
+        return ordered, tuple(sorted(ood_rejected))
+
+    def rerank_and_pack(
+        self,
+        *,
+        tickets: Sequence[SeatTicket],
+        urgency_items: Sequence[UrgencyScoreItem],
+        sightline_scores: Sequence[SightlineScore],
+        bias_registry: PropensityRegistry,
+        top_k: int = 8,
+        strict_caps: bool = True,
+    ) -> RerankOutcome:
+        if not tickets or top_k <= 0:
+            return RerankOutcome(
+                status=PackStatus.EMPTY_POOL,
+                policy_digest=self._policy_digest,
+                bias_model_version=bias_registry.model_version,
+                ood_rejected_ids=(),
+                deferred_by_diversity_ids=(),
+                tier_distribution={},
+                floor_distribution={},
+                ranked_seats=(),
+            )
+
+        ordered, ood_rejected = self.score_candidates(
+            tickets=tickets,
+            urgency_items=urgency_items,
+            sightline_scores=sightline_scores,
+            bias_registry=bias_registry,
+        )
+        return self.pack_order(
+            ordered,
+            ood_rejected=ood_rejected,
+            bias_model_version=bias_registry.model_version,
+            top_k=top_k,
+            strict_caps=strict_caps,
+        )
+
+    def pack_order(
+        self,
+        ordered: Sequence[ScoredSeat],
+        *,
+        ood_rejected: Sequence[str] = (),
+        bias_model_version: int,
+        top_k: int,
+        strict_caps: bool = True,
+    ) -> RerankOutcome:
+        """Take the first ``top_k`` seats from a pre-scored order under the caps."""
+        if not ordered:
+            return RerankOutcome(
+                status=PackStatus.ALL_OOD_REJECTED if ood_rejected else PackStatus.EMPTY_POOL,
+                policy_digest=self._policy_digest,
+                bias_model_version=bias_model_version,
+                ood_rejected_ids=tuple(sorted(ood_rejected)),
+                deferred_by_diversity_ids=(),
+                tier_distribution={},
+                floor_distribution={},
+                ranked_seats=(),
+            )
 
         tier_counts: dict[str, int] = {}
         floor_counts: dict[str, int] = {}
-        selected_rows: list[tuple[float, float, str, SeatTicket, float, float, tuple[ChannelBreakdown, ...]]] = []
-        deferred_rows: list[tuple[float, float, str, SeatTicket, float, float, tuple[ChannelBreakdown, ...]]] = []
+        selected_rows: list[ScoredSeat] = []
+        deferred_rows: list[ScoredSeat] = []
 
-        for row in scored_pool:
+        for item in ordered:
             if len(selected_rows) >= top_k:
                 break
-            seat = row[3]
+            seat = item.seat
             if (
                 tier_counts.get(seat.tier, 0) >= self.config.max_per_tier
                 or floor_counts.get(seat.floor, 0) >= self.config.max_per_floor
             ):
-                deferred_rows.append(row)
+                deferred_rows.append(item)
                 continue
-            selected_rows.append(row)
+            selected_rows.append(item)
             tier_counts[seat.tier] = tier_counts.get(seat.tier, 0) + 1
             floor_counts[seat.floor] = floor_counts.get(seat.floor, 0) + 1
 
         if not strict_caps and len(selected_rows) < top_k:
-            for row in deferred_rows:
+            for item in deferred_rows:
                 if len(selected_rows) >= top_k:
                     break
-                seat = row[3]
-                selected_rows.append(row)
+                seat = item.seat
+                selected_rows.append(item)
                 tier_counts[seat.tier] = tier_counts.get(seat.tier, 0) + 1
                 floor_counts[seat.floor] = floor_counts.get(seat.floor, 0) + 1
 
-        selected_ids = {row[3].ticket_id for row in selected_rows}
-        deferred_ids = tuple(row[3].ticket_id for row in deferred_rows if row[3].ticket_id not in selected_ids)
+        selected_ids = {item.seat.ticket_id for item in selected_rows}
+        deferred_ids = tuple(item.seat.ticket_id for item in deferred_rows if item.seat.ticket_id not in selected_ids)
 
         packed = tuple(
             PackedSeatItem(
                 rank=idx,
-                ticket_id=row[3].ticket_id,
-                performance_id=row[3].performance_id,
-                seat_label=row[3].seat_label,
-                tier=row[3].tier,
-                floor=row[3].floor,
-                utc_bucket_key=row[3].utc_bucket_key,
-                minutes_to_curtain=row[3].minutes_to_curtain,
-                benefit_price=f"{row[3].benefit_price:.2f}",
-                exposure_slot=row[3].exposure_slot,
-                ips_multiplier=row[4],
-                fused_base_score=row[5],
-                final_score=row[0],
-                channels=row[6],
+                ticket_id=item.seat.ticket_id,
+                performance_id=item.seat.performance_id,
+                seat_label=item.seat.seat_label,
+                tier=item.seat.tier,
+                floor=item.seat.floor,
+                utc_bucket_key=item.seat.utc_bucket_key,
+                minutes_to_curtain=item.seat.minutes_to_curtain,
+                benefit_price=f"{item.seat.benefit_price:.2f}",
+                exposure_slot=item.seat.exposure_slot,
+                ips_multiplier=item.ips_multiplier,
+                fused_base_score=item.fused_base_score,
+                final_score=item.final_score,
+                channels=item.channels,
             )
-            for idx, row in enumerate(selected_rows, start=1)
+            for idx, item in enumerate(selected_rows, start=1)
         )
 
         return RerankOutcome(
             status=PackStatus.OK,
             policy_digest=self._policy_digest,
-            bias_model_version=bias_registry.model_version,
+            bias_model_version=bias_model_version,
             ood_rejected_ids=tuple(sorted(ood_rejected)),
             deferred_by_diversity_ids=deferred_ids,
             tier_distribution=dict(sorted(tier_counts.items())),

@@ -12,6 +12,7 @@ from .types import (
     PackerConfig,
     RerankEvalReport,
     RerankOutcome,
+    ScoredSeat,
 )
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "PackerConfig",
     "RerankEvalReport",
     "RerankOutcome",
+    "ScoredSeat",
     "TierDiversityPacker",
     "compute_rerank_pr_auc",
     "evaluate_rerank_metrics",

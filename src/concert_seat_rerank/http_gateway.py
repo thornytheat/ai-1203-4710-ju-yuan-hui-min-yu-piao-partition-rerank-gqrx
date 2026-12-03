@@ -6,13 +6,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from concert_seat_rerank.boxoffice_trace import BoxOfficeTraceError
+from concert_seat_rerank.boxoffice_trace import BatchPaginationError, BoxOfficeTraceError
 from concert_seat_rerank.quota_conservation import QuotaAllocationError
 from concert_seat_rerank.ranker_app import ConcertRerankApp, RuntimeConfigPaths
 from concert_seat_rerank.seat_bias_estimator import BiasRegistryError, StaleBiasVersionError
 from concert_seat_rerank.showtime_pool_ingest import TicketIngestError
 from concert_seat_rerank.sightline_scorer import SightlineScorerError
 from concert_seat_rerank.urgency_decay_model import UrgencyError
+
+
+def _statuses(body: dict[str, object]) -> dict[str, object] | None:
+    raw = body.get("performance_statuses")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise BatchPaginationError("INVALID_PERFORMANCE_STATUSES", "performance_statuses must be a JSON object")
+    return {str(k): v for k, v in raw.items()}
 
 
 class BoxOfficeRouter:
@@ -26,7 +35,11 @@ class BoxOfficeRouter:
             ("GET", "/routes"): self._routes,
             ("GET", "/api/v1/pool"): self._pool_state,
             ("GET", "/api/v1/runs"): self._recent_runs,
+            ("GET", "/api/v1/batches"): self._get_batch_page,
             ("POST", "/api/v1/rerank"): self._post_rerank,
+            ("POST", "/api/v1/rerank/batches"): self._post_create_batch,
+            ("POST", "/api/v1/rerank/batches/page"): self._post_batch_page,
+            ("POST", "/api/v1/refunds"): self._post_refunds,
             ("POST", "/api/v1/propensity/publish"): self._post_publish_bias,
             ("POST", "/api/v1/traps/verify"): self._post_verify_traps,
         }
@@ -51,6 +64,8 @@ class BoxOfficeRouter:
             }
         try:
             return fn(payload or {}, query)
+        except BatchPaginationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, **exc.serialize()}
         except StaleBiasVersionError as exc:
             return HTTPStatus.CONFLICT, {"ok": False, **exc.serialize()}
         except (
@@ -104,6 +119,76 @@ class BoxOfficeRouter:
             reference_iso=ref_iso,
             top_k=top_k,
             strict_caps=strict_caps,
+            performance_statuses=_statuses(body),
+        )
+        return HTTPStatus.OK, {"ok": True, **outcome}
+
+    def _post_create_batch(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_tickets = body.get("tickets")
+        if raw_tickets is not None and not isinstance(raw_tickets, list):
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "INVALID_TICKETS_PAYLOAD",
+                "message": "Field 'tickets' must be a JSON list when provided",
+            }
+        outcome = self.app.create_rerank_batch(
+            raw_tickets=raw_tickets,
+            reference_iso=str(body["reference_iso"]) if "reference_iso" in body else None,
+            page_size=int(body.get("page_size", 5)),
+            request_id=str(body["request_id"]) if "request_id" in body else None,
+            performance_statuses=_statuses(body),
+        )
+        return HTTPStatus.OK, {"ok": True, **outcome}
+
+    def _post_batch_page(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        batch_id = str(body.get("batch_id", "")).strip()
+        if not batch_id:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_BATCH_ID",
+                "message": "batch_id is required to continue paging",
+            }
+        receipt = self.app.fetch_batch_page(
+            batch_id=batch_id,
+            cursor_token=str(body["cursor"]) if "cursor" in body else None,
+            page_no=int(body["page_no"]) if "page_no" in body else None,
+            request_id=str(body["request_id"]) if "request_id" in body else None,
+            reference_iso=str(body["reference_iso"]) if "reference_iso" in body else None,
+            performance_statuses=_statuses(body),
+        )
+        return HTTPStatus.OK, {"ok": True, "page_receipt": receipt}
+
+    def _get_batch_page(self, _body: dict[str, object], query: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        batch_id = (query.get("batch_id", [""])[0]).strip()
+        if not batch_id:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "MISSING_BATCH_ID",
+                "message": "batch_id query parameter is required",
+            }
+        receipt = self.app.fetch_batch_page(
+            batch_id=batch_id,
+            cursor_token=query.get("cursor", [None])[0],
+            page_no=int(query["page_no"][0]) if query.get("page_no", ["0"])[0].isdigit() else None,
+            request_id=query.get("request_id", [None])[0],
+            reference_iso=query.get("reference_iso", [None])[0],
+        )
+        return HTTPStatus.OK, {"ok": True, "page_receipt": receipt}
+
+    def _post_refunds(self, body: dict[str, object], _q: dict[str, list[str]]) -> tuple[int, dict[str, object]]:
+        raw_refunds = body.get("refunds")
+        if raw_refunds is None:
+            raw_refunds = [body] if "ticket_id" in body else None
+        if not isinstance(raw_refunds, list):
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error_code": "INVALID_REFUNDS_PAYLOAD",
+                "message": "Field 'refunds' must be a JSON list of returned ticket records",
+            }
+        outcome = self.app.apply_refunds(
+            raw_refunds,
+            processing_reference_iso=str(body["reference_iso"]) if "reference_iso" in body else None,
+            update_pool=not bool(body.get("dry_run", False)),
         )
         return HTTPStatus.OK, {"ok": True, **outcome}
 

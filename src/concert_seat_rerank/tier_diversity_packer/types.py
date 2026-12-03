@@ -3,6 +3,8 @@ from __future__ import annotations
 from enum import Enum
 from typing import Mapping, NamedTuple, Tuple
 
+from concert_seat_rerank.showtime_pool_ingest import SeatTicket
+
 
 class PackStatus(str, Enum):
     OK = "OK"
@@ -85,6 +87,35 @@ class PackedSeatItem(NamedTuple):
             "final_score": round(self.final_score, 6),
             "channels": [ch.as_record() for ch in self.channels],
         }
+
+
+class ScoredSeat(NamedTuple):
+    seat: SeatTicket
+    final_score: float
+    fused_base_score: float
+    ips_multiplier: float
+    channels: Tuple[ChannelBreakdown, ...]
+
+    def as_snapshot_entry(self, *, rank: int) -> dict[str, object]:
+        record = PackedSeatItem(
+            rank=rank,
+            ticket_id=self.seat.ticket_id,
+            performance_id=self.seat.performance_id,
+            seat_label=self.seat.seat_label,
+            tier=self.seat.tier,
+            floor=self.seat.floor,
+            utc_bucket_key=self.seat.utc_bucket_key,
+            minutes_to_curtain=self.seat.minutes_to_curtain,
+            benefit_price=f"{self.seat.benefit_price:.2f}",
+            exposure_slot=self.seat.exposure_slot,
+            ips_multiplier=self.ips_multiplier,
+            fused_base_score=self.fused_base_score,
+            final_score=self.final_score,
+            channels=self.channels,
+        ).as_record()
+        record["performance_status"] = self.seat.performance_status
+        record["ticket_origin"] = self.seat.ticket_origin
+        return record
 
 
 class RerankOutcome(NamedTuple):

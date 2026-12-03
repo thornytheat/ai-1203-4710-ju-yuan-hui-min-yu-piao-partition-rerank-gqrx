@@ -15,6 +15,7 @@ from concert_seat_rerank.seat_bias_estimator import BiasModelSnapshot
 from concert_seat_rerank.tier_diversity_packer import RerankOutcome
 
 from .types import (
+    BatchLedgerEntry,
     BoxOfficeTraceError,
     ExportSealReceipt,
     RankingLedgerEntry,
@@ -88,6 +89,40 @@ class BoxOfficeTraceLedger:
                         updated_at TEXT NOT NULL,
                         model_digest TEXT NOT NULL,
                         snapshot_json TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS boxoffice_rerank_batches (
+                        batch_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        reference_utc_iso TEXT NOT NULL,
+                        pool_digest TEXT NOT NULL,
+                        bias_model_version INTEGER NOT NULL,
+                        bias_model_digest TEXT NOT NULL,
+                        policy_digest TEXT NOT NULL,
+                        page_size INTEGER NOT NULL,
+                        created_request_id TEXT NOT NULL,
+                        snapshot_json TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS boxoffice_batch_page_requests (
+                        batch_id TEXT NOT NULL,
+                        page_no INTEGER NOT NULL,
+                        request_id TEXT NOT NULL,
+                        request_digest TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        receipt_json TEXT NOT NULL,
+                        PRIMARY KEY (batch_id, page_no, request_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS boxoffice_refund_events (
+                        ticket_id TEXT NOT NULL,
+                        performance_id TEXT NOT NULL,
+                        refunded_at_utc_iso TEXT NOT NULL,
+                        verdict TEXT NOT NULL,
+                        accepted INTEGER NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        PRIMARY KEY (ticket_id, performance_id, refunded_at_utc_iso)
                     );
                     """
                 )
@@ -205,6 +240,168 @@ class BoxOfficeTraceLedger:
         finally:
             conn.close()
 
+    def create_batch(self, entry: BatchLedgerEntry) -> BatchLedgerEntry:
+        conn = self._open_db()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO boxoffice_rerank_batches (
+                        batch_id, run_id, created_at, reference_utc_iso, pool_digest,
+                        bias_model_version, bias_model_digest, policy_digest,
+                        page_size, created_request_id, snapshot_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry.batch_id,
+                        entry.run_id,
+                        entry.created_at,
+                        entry.reference_utc_iso,
+                        entry.pool_digest,
+                        entry.bias_model_version,
+                        entry.bias_model_digest,
+                        entry.policy_digest,
+                        entry.page_size,
+                        entry.created_request_id,
+                        json.dumps(list(entry.snapshot_entries), ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+        finally:
+            conn.close()
+        return entry
+
+    def fetch_batch(self, batch_id: str) -> BatchLedgerEntry | None:
+        conn = self._open_db()
+        try:
+            row = conn.execute(
+                "SELECT * FROM boxoffice_rerank_batches WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            return self._batch_entry_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def fetch_batch_by_create_request(self, request_id: str) -> BatchLedgerEntry | None:
+        conn = self._open_db()
+        try:
+            row = conn.execute(
+                "SELECT * FROM boxoffice_rerank_batches WHERE created_request_id = ? ORDER BY created_at ASC LIMIT 1",
+                (request_id,),
+            ).fetchone()
+            return self._batch_entry_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _batch_entry_from_row(row: sqlite3.Row) -> BatchLedgerEntry:
+        return BatchLedgerEntry(
+            batch_id=str(row["batch_id"]),
+            run_id=str(row["run_id"]),
+            created_at=str(row["created_at"]),
+            reference_utc_iso=str(row["reference_utc_iso"]),
+            pool_digest=str(row["pool_digest"]),
+            bias_model_version=int(row["bias_model_version"]),
+            bias_model_digest=str(row["bias_model_digest"]),
+            policy_digest=str(row["policy_digest"]),
+            page_size=int(row["page_size"]),
+            created_request_id=str(row["created_request_id"]),
+            snapshot_entries=tuple(json.loads(str(row["snapshot_json"]))),
+        )
+
+    def fetch_page_request(self, *, batch_id: str, page_no: int, request_id: str) -> dict[str, object] | None:
+        conn = self._open_db()
+        try:
+            row = conn.execute(
+                """
+                SELECT receipt_json FROM boxoffice_batch_page_requests
+                WHERE batch_id = ? AND page_no = ? AND request_id = ?
+                """,
+                (batch_id, int(page_no), request_id),
+            ).fetchone()
+            return json.loads(str(row["receipt_json"])) if row is not None else None
+        finally:
+            conn.close()
+
+    def record_page_request(
+        self,
+        *,
+        batch_id: str,
+        page_no: int,
+        request_id: str,
+        request_digest: str,
+        receipt: dict[str, object],
+    ) -> None:
+        recorded_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = self._open_db()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO boxoffice_batch_page_requests (
+                        batch_id, page_no, request_id, request_digest, recorded_at, receipt_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        batch_id,
+                        int(page_no),
+                        request_id,
+                        request_digest,
+                        recorded_at,
+                        json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+                    ),
+                )
+        finally:
+            conn.close()
+
+    def record_refund_event(
+        self,
+        *,
+        ticket_id: str,
+        performance_id: str,
+        refunded_at_utc_iso: str,
+        verdict: str,
+        accepted: bool,
+    ) -> bool:
+        recorded_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = self._open_db()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO boxoffice_refund_events (
+                        ticket_id, performance_id, refunded_at_utc_iso, verdict, accepted, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (ticket_id, performance_id, refunded_at_utc_iso, verdict, 1 if accepted else 0, recorded_at),
+                )
+                return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    def fetch_accepted_refunds(self, *, since_utc_iso: str) -> list[dict[str, object]]:
+        conn = self._open_db()
+        try:
+            rows = conn.execute(
+                """
+                SELECT ticket_id, performance_id, refunded_at_utc_iso, recorded_at
+                FROM boxoffice_refund_events
+                WHERE accepted = 1 AND recorded_at >= ?
+                ORDER BY recorded_at ASC, ticket_id ASC
+                """,
+                (since_utc_iso,),
+            ).fetchall()
+            return [
+                {
+                    "ticket_id": str(r["ticket_id"]),
+                    "performance_id": str(r["performance_id"]),
+                    "refunded_at_utc_iso": str(r["refunded_at_utc_iso"]),
+                    "recorded_at": str(r["recorded_at"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
     def recent_runs(self, *, limit: int = 15) -> list[dict[str, object]]:
         conn = self._open_db()
         try:
@@ -225,6 +422,7 @@ class BoxOfficeTraceLedger:
         try:
             mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
             total_runs = int(conn.execute("SELECT COUNT(*) FROM boxoffice_rerank_runs").fetchone()[0])
+            total_batches = int(conn.execute("SELECT COUNT(*) FROM boxoffice_rerank_batches").fetchone()[0])
             total_bias = int(conn.execute("SELECT COUNT(*) FROM propensity_version_archive").fetchone()[0])
             max_v_row = conn.execute("SELECT MAX(model_version) FROM propensity_version_archive").fetchone()
             latest_v = int(max_v_row[0]) if max_v_row and max_v_row[0] is not None else 0
@@ -241,6 +439,7 @@ class BoxOfficeTraceLedger:
                 total_bias_snapshots=total_bias,
                 latest_bias_version=latest_v,
                 recent_run_ids=tuple(str(r["run_id"]) for r in recents),
+                total_batches=total_batches,
             )
         finally:
             conn.close()

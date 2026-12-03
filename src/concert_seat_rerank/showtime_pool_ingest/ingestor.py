@@ -9,7 +9,10 @@ from typing import Mapping, Sequence
 from .types import (
     IngestBatchResult,
     IngestFaultCode,
+    PerformanceStatus,
     QuarantinedTicket,
+    RefundValidation,
+    RefundVerdict,
     SeatTicket,
     TicketIngestError,
 )
@@ -72,6 +75,18 @@ def _parse_money(raw_val: object, field_name: str, ticket_id: str) -> Decimal:
     return dec.quantize(Decimal("0.01"))
 
 
+def _parse_performance_status(raw: object, *, ticket_id: str) -> PerformanceStatus:
+    raw_status = str(raw or PerformanceStatus.ON_SALE.value).strip().upper()
+    try:
+        return PerformanceStatus(raw_status)
+    except ValueError as exc:
+        raise TicketIngestError(
+            IngestFaultCode.INVALID_PERFORMANCE_STATUS,
+            f"Unrecognized performance status '{raw}'",
+            ticket_id=ticket_id,
+        ) from exc
+
+
 def _validate_single_ticket(
     raw: Mapping[str, object],
     *,
@@ -100,6 +115,8 @@ def _validate_single_ticket(
             f"Performance curtain {curtain_utc.isoformat()} already passed reference {reference_utc.isoformat()}",
             ticket_id=ticket_id,
         )
+
+    performance_status = _parse_performance_status(raw.get("performance_status"), ticket_id=ticket_id)
 
     tier = str(raw.get("tier", "")).strip()
     if tier not in valid_tiers:
@@ -157,6 +174,8 @@ def _validate_single_ticket(
         remaining_in_section=remaining,
         exposure_slot=slot,
         sightline_features=features,
+        performance_status=performance_status.value,
+        ticket_origin=str(raw.get("ticket_origin", "POOL")).strip().upper() or "POOL",
     )
 
 
@@ -222,4 +241,125 @@ def ingest_ticket_pool(
         accepted=tuple(accepted),
         quarantined=tuple(quarantined),
         bucket_counts=dict(sorted(bucket_counts.items())),
+        withdrawn_performances=tuple(
+            sorted(
+                (seat.performance_id, seat.performance_status)
+                for seat in accepted
+                if not PerformanceStatus(seat.performance_status).removes_seats_from_recommendation
+            )
+        ),
+    )
+
+
+def _normalize_refund_row(raw: Mapping[str, object], *, curtain_utc_iso: str) -> dict[str, object]:
+    """An established curtain is authoritative; the returned seat can't invent its own."""
+    normalized = dict(raw)
+    normalized["curtain_time"] = curtain_utc_iso
+    normalized.setdefault("performance_title", "")
+    normalized.setdefault("seat_label", "")
+    return normalized
+
+
+def validate_refund_record(
+    raw: Mapping[str, object],
+    *,
+    established_curtain_utc_iso: str,
+    cancelled_performance_ids: frozenset[str] = frozenset(),
+    seen_refund_keys: set[tuple[str, str]] | None = None,
+    processing_reference_iso: str | None = None,
+) -> RefundValidation:
+    """Gate a late-arriving refunded seat back into the recommendable pool.
+
+    A refund record can only re-enter the pool when the performance has not
+    started yet (relative to both the refund event and the moment the record is
+    processed), the performance is not cancelled, and the record has not already
+    been applied once.
+    """
+    ticket_id = str(raw.get("ticket_id", "")).strip()
+    performance_id = str(raw.get("performance_id", "")).strip()
+    raw_refunded_at = str(raw.get("refunded_at", "")).strip()
+
+    def _verdict(verdict: RefundVerdict, detail: str, *, curtain: str | None = None) -> RefundValidation:
+        return RefundValidation(
+            ticket_id=ticket_id,
+            performance_id=performance_id,
+            refunded_at_utc_iso=str(raw_refunded_at),
+            verdict=verdict,
+            detail=detail,
+            curtain_utc_iso=curtain,
+        )
+
+    if not ticket_id:
+        return _verdict(RefundVerdict.REJECTED_INVALID_TICKET, "Refund record missing ticket_id")
+    if not performance_id:
+        return _verdict(RefundVerdict.REJECTED_INVALID_TICKET, "Refund record missing performance_id")
+
+    try:
+        refunded_at = parse_utc_timestamp(raw_refunded_at, ticket_id=ticket_id)
+    except TicketIngestError as exc:
+        return _verdict(RefundVerdict.REJECTED_INVALID_EVENT_TIME, exc.detail)
+
+    try:
+        curtain_utc = parse_utc_timestamp(established_curtain_utc_iso, ticket_id=ticket_id)
+    except TicketIngestError as exc:
+        return _verdict(RefundVerdict.REJECTED_INVALID_EVENT_TIME, f"Established curtain time unusable: {exc.detail}")
+
+    normalized_curtain = curtain_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if performance_id in cancelled_performance_ids:
+        return _verdict(
+            RefundVerdict.REJECTED_PERFORMANCE_CANCELLED,
+            f"Performance {performance_id} is cancelled; refunded seat stays out of the pool",
+            curtain=normalized_curtain,
+        )
+    if refunded_at >= curtain_utc:
+        return _verdict(
+            RefundVerdict.REJECTED_CURTAIN_ALREADY_STARTED,
+            f"Refund observed at {refunded_at.strftime('%Y-%m-%dT%H:%M:%SZ')} after curtain {normalized_curtain}; seat must not re-enter the pool",
+            curtain=normalized_curtain,
+        )
+    if processing_reference_iso is not None:
+        try:
+            processed_at = parse_utc_timestamp(processing_reference_iso, ticket_id=ticket_id)
+        except TicketIngestError as exc:
+            return _verdict(RefundVerdict.REJECTED_INVALID_EVENT_TIME, exc.detail)
+        if processed_at >= curtain_utc:
+            return _verdict(
+                RefundVerdict.REJECTED_CURTAIN_ALREADY_STARTED,
+                f"Performance curtain {normalized_curtain} had already started when the refund was processed at {processed_at.strftime('%Y-%m-%dT%H:%M:%SZ')}; seat must not re-enter the pool",
+                curtain=normalized_curtain,
+            )
+
+    dedupe_key = (ticket_id, performance_id)
+    if seen_refund_keys is not None and dedupe_key in seen_refund_keys:
+        return _verdict(
+            RefundVerdict.REJECTED_DUPLICATE,
+            f"Refund for '{ticket_id}' at performance '{performance_id}' already applied",
+            curtain=normalized_curtain,
+        )
+
+    try:
+        seat = _validate_single_ticket(
+            _normalize_refund_row(raw, curtain_utc_iso=normalized_curtain),
+            reference_utc=refunded_at,
+            bucket_minutes=15,
+            valid_tiers=DEFAULT_TIERS,
+            valid_floors=DEFAULT_FLOORS,
+            seen_ids=set(),
+        )
+    except TicketIngestError as exc:
+        return _verdict(RefundVerdict.REJECTED_INVALID_TICKET, exc.detail, curtain=normalized_curtain)
+
+    if seen_refund_keys is not None:
+        seen_refund_keys.add(dedupe_key)
+    return RefundValidation(
+        ticket_id=ticket_id,
+        performance_id=performance_id,
+        refunded_at_utc_iso=refunded_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        verdict=RefundVerdict.ACCEPTED,
+        detail=f"Refund accepted; curtain {normalized_curtain} still ahead of refund event",
+        curtain_utc_iso=normalized_curtain,
+        seat=seat._replace(
+            performance_status=PerformanceStatus.ON_SALE.value,
+            ticket_origin="REFUND",
+        ),
     )
