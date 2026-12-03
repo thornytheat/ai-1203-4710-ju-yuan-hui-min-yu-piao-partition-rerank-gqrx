@@ -1,0 +1,27 @@
+{
+  "policy_version": "theater-rerank-v3",
+  "bucket_minutes": 15,
+  "urgency": {
+    "half_life_minutes": 90.0,
+    "softmax_temperature": 1.1,
+    "scarcity_slope": 1.6
+  },
+  "sightline": {
+    "feature_weights": [0.30, 0.24, 0.20, 0.14, 0.08, 0.04],
+    "ood_zscore_threshold": 3.5,
+    "ood_energy_threshold": 2.8,
+    "default_temperature": 1.85
+  },
+  "packer": {
+    "rrf_k": 25,
+    "quantile_alpha": 0.4,
+    "channel_weights": {
+      "urgency": 0.36,
+      "sightline": 0.42,
+      "value": 0.22
+    },
+    "max_per_tier": 2,
+    "max_per_floor": 3,
+    "enable_ips_debiasing": true
+  }
+}

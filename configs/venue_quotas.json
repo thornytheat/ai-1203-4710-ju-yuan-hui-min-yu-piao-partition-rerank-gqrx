@@ -1,0 +1,13 @@
+{
+  "venue_code": "GRAND-HALL-SH",
+  "valid_tiers": ["ORCHESTRA_A", "MEZZANINE_B", "BALCONY_C", "BOX_SIDE"],
+  "valid_floors": ["F1_STALLS", "F2_DRESS", "F3_GALLERY"],
+  "tier_max_share": {
+    "ORCHESTRA_A": 0.35,
+    "MEZZANINE_B": 0.35,
+    "BALCONY_C": 0.30,
+    "BOX_SIDE": 0.20
+  },
+  "subsidy_currency": "CNY",
+  "subsidy_precision": "0.01"
+}

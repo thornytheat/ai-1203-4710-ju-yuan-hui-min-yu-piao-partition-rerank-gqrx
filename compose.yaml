@@ -1,0 +1,20 @@
+services:
+  concert-rerank-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18329:8000"
+    environment:
+      CONCERT_RERANK_HOST: "0.0.0.0"
+      CONCERT_RERANK_PORT: "8000"
+      CONCERT_RERANK_DB: "/app/runtime_data/boxoffice_state.db"
+      CONCERT_RERANK_DATA_DIR: "/app/sample_data"
+      CONCERT_RERANK_CONFIG_DIR: "/app/configs"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped

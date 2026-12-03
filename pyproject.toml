@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "concert-seat-rerank"
+version = "0.1.0"
+description = "Near-curtain municipal theater benefit ticket reranking with diversity and quota conservation"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+concert-rerank = "concert_seat_rerank.cli_runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

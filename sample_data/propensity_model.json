@@ -1,0 +1,19 @@
+{
+  "model_version": 5,
+  "updated_by": "boxoffice_rank_ops",
+  "updated_at": "2026-12-03T08:00:00Z",
+  "decay_gamma": 0.72,
+  "min_propensity": 0.14,
+  "slot_propensities": {
+    "1": 1.00,
+    "2": 0.64,
+    "3": 0.48,
+    "4": 0.39,
+    "5": 0.32,
+    "6": 0.27,
+    "7": 0.23,
+    "8": 0.20,
+    "9": 0.17,
+    "10": 0.15
+  }
+}

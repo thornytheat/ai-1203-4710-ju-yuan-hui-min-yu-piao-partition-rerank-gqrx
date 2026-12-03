@@ -1,0 +1,11 @@
+{
+  "campaign_id": "CULTURE-SUBSIDY-2026W49",
+  "total_budget_cny": "1000.00",
+  "total_quota_tickets": 10,
+  "tier_weights": {
+    "ORCHESTRA_A": "3.0",
+    "MEZZANINE_B": "3.0",
+    "BALCONY_C": "3.0",
+    "BOX_SIDE": "1.0"
+  }
+}
